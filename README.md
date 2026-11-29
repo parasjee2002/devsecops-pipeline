@@ -97,5 +97,5 @@ cosign verify ghcr.io/<user>/<repo>@<digest> \
 
 **After the fix, all checks pass:**
 
-![PR green checks](docs/04-pr-green-checks.png)
+![PR green checks](docs/05-all-check-pass.png)
 
