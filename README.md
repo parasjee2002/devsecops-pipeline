@@ -75,3 +75,22 @@ cosign verify ghcr.io/<user>/<repo>@<digest> \
 - Weekly scheduled full ZAP scan (`zap-full-scan.py`) for active attacks.
 - Terraform for Azure/GCP + Checkov policy-as-code, then deploy to AKS/GKE with Kyverno admission policies.
 - Add a DefectDojo instance to collect and de-duplicate findings.
+
+## Demo
+
+**Trivy caught a vulnerable package in the base image, and I fixed it by patching the OS layer.**
+
+![Trivy failure](docs/01-trivy-fail.png)
+
+**All pipeline stages passing:**
+
+![Green pipeline](docs/02-pipeline-green.png)
+
+**Insecure pull request blocked by the pipeline (hardcoded secret, SQL injection, vulnerable dependency, root container):**
+
+![PR red checks](docs/03-pr-red-checks.png)
+
+**After the fix, all checks pass:**
+
+![PR green checks](docs/04-pr-green-checks.png)
+
