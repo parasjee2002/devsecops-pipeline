@@ -91,6 +91,10 @@ cosign verify ghcr.io/<user>/<repo>@<digest> \
 
 ![PR red checks](docs/03-trivy-fail.png)
 
+**After the fix, Container pipeline working:**
+
+![PR green checks](docs/04-pr-green-checks.png)
+
 **After the fix, all checks pass:**
 
 ![PR green checks](docs/04-pr-green-checks.png)
