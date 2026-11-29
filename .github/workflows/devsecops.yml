@@ -194,6 +194,9 @@ jobs:
           REPO="ghcr.io/${GITHUB_REPOSITORY,,}"
           docker tag "$IMAGE_NAME:$GITHUB_SHA" "$REPO:$GITHUB_SHA"
           docker push "$REPO:$GITHUB_SHA"
-          DIGEST="$(docker inspect --format='{{index .RepoDigests 0}}' "$REPO:$GITHUB_SHA")"
+          # Pick the digest that belongs to the GHCR repo (RepoDigests can also list local names)
+          DIGEST="$(docker inspect --format='{{range .RepoDigests}}{{println .}}{{end}}' "$REPO:$GITHUB_SHA" | grep "^${REPO}@" | head -n 1)"
+          test -n "$DIGEST"
+          echo "Signing $DIGEST"
           cosign sign --yes "$DIGEST"
           cosign attest --yes --type cyclonedx --predicate sbom.cdx.json "$DIGEST"
