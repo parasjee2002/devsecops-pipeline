@@ -94,3 +94,22 @@ cosign verify ghcr.io/<user>/<repo>@<digest> \
 
 ![PR green checks](docs/04-pr-green-checks.png)
 
+
+## Demo
+
+**Trivy caught a vulnerable package in the base image, and I fixed it by patching the OS layer.**
+
+![Trivy failure](docs/01-trivy-fail.png)
+
+**All pipeline stages passing:**
+
+![Green pipeline](docs/02-trivy-fail.png)
+
+**Insecure pull request blocked by the pipeline (hardcoded secret, SQL injection, vulnerable dependency, root container):**
+
+![PR red checks](docs/03-trivy-fail.png)
+
+**After the fix, all checks pass:**
+
+![PR green checks](docs/04-pr-green-checks.png)
+
