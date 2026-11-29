@@ -1,0 +1,199 @@
+name: DevSecOps Pipeline
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  IMAGE_NAME: devsecops-demo
+  PYTHON_VERSION: "3.12"
+
+jobs:
+  # ---------- Stage 1: static checks (run in parallel, fail fast) ----------
+  test:
+    name: Unit tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+      - run: pip install -r requirements.txt -r requirements-dev.txt
+      - run: pytest -q
+
+  secrets-scan:
+    name: Secrets scan (Gitleaks)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # scan full git history, not just the latest commit
+      - uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  sast:
+    name: SAST (Semgrep + Bandit)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write # upload results to the GitHub Security tab
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - run: pip install semgrep bandit
+      - name: Bandit (Python-specific issues, medium+ severity)
+        run: bandit -r app -ll
+      - name: Semgrep (OWASP Top 10 / Flask rules)
+        run: >
+          semgrep scan --metrics off --error --sarif --output semgrep.sarif
+          --config p/python --config p/flask --config p/owasp-top-ten app
+      - name: Upload SARIF to GitHub Security tab
+        if: always() && hashFiles('semgrep.sarif') != ''
+        continue-on-error: true # needs a public repo or GitHub Advanced Security
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: semgrep.sarif
+
+  sca:
+    name: SCA (pip-audit)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - run: pip install pip-audit
+      - name: Check dependencies for known CVEs
+        run: pip-audit -r requirements.txt
+
+  iac-scan:
+    name: IaC scan (Checkov)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - run: pip install checkov
+      - name: Scan Dockerfile, Kubernetes manifests and this workflow
+        run: checkov -d . --framework dockerfile kubernetes github_actions --compact --quiet
+
+  # ---------- Stage 2: build once, scan the exact artifact we would ship ----------
+  build:
+    name: Build image
+    needs: [test, secrets-scan, sast, sca, iac-scan]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: docker build -t "$IMAGE_NAME:$GITHUB_SHA" .
+      - name: Save image for later jobs
+        run: docker save "$IMAGE_NAME:$GITHUB_SHA" | gzip > image.tar.gz
+      - uses: actions/upload-artifact@v4
+        with:
+          name: image
+          path: image.tar.gz
+          retention-days: 1
+
+  # ---------- Stage 3: scan the built artifact (parallel) ----------
+  image-scan:
+    name: Container scan + SBOM (Trivy)
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: image
+      - run: docker load < image.tar.gz
+      - name: Generate SBOM (CycloneDX)
+        run: >
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v "$PWD:/work"
+          aquasec/trivy:latest image --format cyclonedx --output /work/sbom.cdx.json
+          "$IMAGE_NAME:$GITHUB_SHA"
+      - name: Fail on HIGH/CRITICAL vulnerabilities that have a fix
+        run: >
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v "$PWD:/work"
+          aquasec/trivy:latest image --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1
+          --ignorefile /work/.trivyignore "$IMAGE_NAME:$GITHUB_SHA"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sbom
+          path: sbom.cdx.json
+
+  dast:
+    name: DAST (OWASP ZAP baseline)
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: image
+      - run: docker load < image.tar.gz
+      - name: Start the app
+        run: |
+          docker run -d --name app -p 5000:5000 "$IMAGE_NAME:$GITHUB_SHA"
+          for i in $(seq 1 30); do curl -fs http://localhost:5000/health && break; sleep 2; done
+      - name: ZAP baseline scan (rules in .zap/rules.tsv decide what fails the build)
+        run: |
+          mkdir -p zap && chmod 777 zap && cp .zap/rules.tsv zap/rules.tsv
+          docker run --rm --network host -v "$PWD/zap:/zap/wrk:rw" ghcr.io/zaproxy/zaproxy:stable \
+            zap-baseline.py -t http://localhost:5000 -c rules.tsv -r zap-report.html -I
+      - name: App logs (on failure)
+        if: failure()
+        run: docker logs app
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: zap-report
+          path: zap/zap-report.html
+
+  # ---------- Stage 4: publish + sign (main branch only, after every gate passed) ----------
+  publish-sign:
+    name: Push to GHCR, sign (Cosign), attach SBOM
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [image-scan, dast]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write # keyless signing with GitHub's OIDC identity
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: image
+      - uses: actions/download-artifact@v4
+        with:
+          name: sbom
+      - run: docker load < image.tar.gz
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: sigstore/cosign-installer@v3
+      - name: Push, sign and attest
+        run: |
+          REPO="ghcr.io/${GITHUB_REPOSITORY,,}"
+          docker tag "$IMAGE_NAME:$GITHUB_SHA" "$REPO:$GITHUB_SHA"
+          docker push "$REPO:$GITHUB_SHA"
+          DIGEST="$(docker inspect --format='{{index .RepoDigests 0}}' "$REPO:$GITHUB_SHA")"
+          cosign sign --yes "$DIGEST"
+          cosign attest --yes --type cyclonedx --predicate sbom.cdx.json "$DIGEST"
